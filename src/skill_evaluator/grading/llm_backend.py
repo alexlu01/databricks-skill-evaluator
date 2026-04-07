@@ -238,14 +238,20 @@ def _get_credentials_from_sdk() -> tuple[str, str]:
         host = w.config.host.rstrip("/")
 
         # Always call authenticate() to get a fresh token.  For PAT auth
-        # this is a no-op (returns the same token).  For OAuth/U2M auth
-        # this refreshes the token when it's near expiry.
-        token = w.config.token
-        if not token:
+        # this returns the same token.  For OAuth/U2M auth this refreshes
+        # the token when it's near expiry.  We prefer authenticate() over
+        # w.config.token because the latter can return a cached expired
+        # token that hasn't been refreshed yet.
+        token = None
+        try:
             headers = w.config.authenticate()
             auth_header = headers.get("Authorization", "")
             if auth_header.startswith("Bearer "):
                 token = auth_header[len("Bearer "):]
+        except Exception:
+            pass
+        if not token:
+            token = w.config.token
         logger.info("LLM backend: credentials from Databricks SDK (profile=%s)", profile or "default")
         return host, token
     except Exception as e:
@@ -253,6 +259,23 @@ def _get_credentials_from_sdk() -> tuple[str, str]:
             f"Cannot resolve Databricks credentials. Set DATABRICKS_HOST + DATABRICKS_TOKEN "
             f"env vars, or configure a profile in ~/.databrickscfg. SDK error: {e}"
         ) from e
+
+
+_dse_profile_available: bool | None = None
+
+
+def _has_dse_profile() -> bool:
+    """Check if a DSE profile is configured (SDK token refresh available)."""
+    global _dse_profile_available
+    if _dse_profile_available is not None:
+        return _dse_profile_available
+    try:
+        from ..auth import load_config
+        ws_config = load_config()
+        _dse_profile_available = ws_config is not None and bool(ws_config.host)
+    except Exception:
+        _dse_profile_available = False
+    return _dse_profile_available
 
 
 def _get_openai_client_and_model(model: str) -> tuple[Any, str]:
@@ -263,9 +286,10 @@ def _get_openai_client_and_model(model: str) -> tuple[Any, str]:
     2. Direct: constructs base_url from DATABRICKS_HOST or DATABRICKS_API_BASE,
        appending /serving-endpoints if needed.
 
-    Falls back to the Databricks SDK (WorkspaceClient) for host and token
-    when environment variables are not set (e.g., when running inside the
-    MCP server process).
+    Credential resolution priority:
+    1. Databricks SDK (when DSE profile exists) — provides OAuth token refresh
+    2. Environment variables (DATABRICKS_TOKEN, DATABRICKS_API_KEY, OPENAI_API_KEY)
+    3. Databricks SDK (default profile) — fallback for SDK-only setups
 
     Args:
         model: Model string like "databricks/databricks-claude-sonnet-4-6"
@@ -281,21 +305,40 @@ def _get_openai_client_and_model(model: str) -> tuple[Any, str]:
     else:
         endpoint_name = model
 
-    # Resolve credentials: env vars first, then Databricks SDK (OAuth/U2M)
-    api_key = (
-        os.environ.get("DATABRICKS_TOKEN")
-        or os.environ.get("DATABRICKS_API_KEY")
-        or os.environ.get("OPENAI_API_KEY")
-        or ""
-    )
-    host = os.environ.get("DATABRICKS_HOST", "").rstrip("/")
+    # When a DSE profile is configured, prefer the Databricks SDK because
+    # it refreshes OAuth tokens automatically.  Env vars contain a static
+    # snapshot from ``dse setup`` that expires after ~1 hour.
+    api_key = ""
+    host = ""
 
-    if not api_key or not host:
-        sdk_host, sdk_token = _get_credentials_from_sdk()
-        if not host:
+    if _has_dse_profile():
+        try:
+            sdk_host, sdk_token = _get_credentials_from_sdk()
             host = sdk_host
-        if not api_key:
             api_key = sdk_token
+        except Exception:
+            pass  # Fall through to env vars
+
+    if not api_key:
+        api_key = (
+            os.environ.get("DATABRICKS_TOKEN")
+            or os.environ.get("DATABRICKS_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+            or ""
+        )
+    if not host:
+        host = os.environ.get("DATABRICKS_HOST", "").rstrip("/")
+
+    # Last resort: SDK without requiring a profile
+    if not api_key or not host:
+        try:
+            sdk_host, sdk_token = _get_credentials_from_sdk()
+            if not host:
+                host = sdk_host
+            if not api_key:
+                api_key = sdk_token
+        except Exception:
+            pass
 
     # Determine base_url
     gateway = _get_gateway_base_url()

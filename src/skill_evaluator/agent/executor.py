@@ -379,21 +379,28 @@ def _get_agent_env(
             from databricks.sdk import WorkspaceClient
             w = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
             sdk_host = w.config.host.rstrip("/")
-            # config.token is None for OAuth (databricks-cli) auth —
-            # get it from the header factory which handles token refresh.
-            sdk_token = w.config.token
-            if not sdk_token:
+            # Prefer authenticate() over config.token — the latter can return
+            # a cached expired token for OAuth/U2M auth, while authenticate()
+            # triggers a refresh when the token is near expiry.
+            sdk_token = None
+            try:
                 headers = w.config.authenticate()
                 auth_header = headers.get("Authorization", "")
                 if auth_header.startswith("Bearer "):
                     sdk_token = auth_header[len("Bearer "):]
+            except Exception:
+                pass
+            if not sdk_token:
+                sdk_token = w.config.token
 
             env.setdefault("DATABRICKS_HOST", sdk_host)
             env.setdefault("DATABRICKS_TOKEN", sdk_token)
             env.setdefault("ANTHROPIC_BASE_URL", f"{sdk_host}/anthropic")
             env.setdefault("ANTHROPIC_AUTH_TOKEN", sdk_token)
+            # Always pass the profile so that MCP tools inside the subprocess
+            # can use the Databricks SDK to refresh tokens independently.
             if profile:
-                env.setdefault("DATABRICKS_CONFIG_PROFILE", profile)
+                env["DATABRICKS_CONFIG_PROFILE"] = profile
             logger.info("Agent env: credentials from Databricks SDK (profile=%s)", profile or "default")
         except Exception as e:
             logger.warning("Could not resolve Databricks credentials from SDK: %s", e)
