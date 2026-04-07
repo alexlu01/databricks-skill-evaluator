@@ -191,29 +191,29 @@ Levels run in cost order. L1 and L3 are fast gates; L2/L4/L5 are agent-based.
 
 | Level | Name | What It Tests | Needs Agent? | Time |
 |-------|------|---------------|-------------|------|
-| L1 | **Unit Tests** | Code syntax, broken links, YAML validity | No | Seconds |
-| L3 | **Static Eval** | SKILL.md quality (10 criteria via LLM judge) | No | ~30s |
-| L2 | **Integration** | End-to-end MCP tool calls against Databricks | Yes | Minutes |
-| L4 | **Thinking** | Agent reasoning: efficiency, clarity, recovery | Yes | Minutes |
-| L5 | **Output** | WITH vs WITHOUT skill comparison | Yes | Minutes |
+| L1 | [**Unit Tests**](TECHNICAL.md#level-1-unit-tests) | Extracts fenced code blocks from markdown and validates syntax (`ast.parse`, SQL structure, `yaml.safe_load`); checks relative links resolve | No | Seconds |
+| L3 | [**Static Eval**](TECHNICAL.md#level-3-static-eval) | LLM judge scores SKILL.md on 10 quality dimensions (security, structure, tool accuracy, examples, error handling, etc.) | No | ~30s |
+| L2 | [**Integration**](TECHNICAL.md#level-2-integration-tests) | Spawns a real Claude agent with MCP tools against your Databricks workspace; runs `ground_truth.yaml` test cases and validates tool call traces | Yes | Minutes |
+| L4 | [**Thinking**](TECHNICAL.md#level-4-thinking-eval) | Evaluates agent reasoning quality — efficiency (minimum tool calls?), clarity (backtracking?), recovery (error handling?), completeness | Yes | Minutes |
+| L5 | [**Output**](TECHNICAL.md#level-5-output-eval) | Controlled experiment: runs each test case WITH and WITHOUT the skill, then classifies assertions as POSITIVE, REGRESSION, NEEDS_SKILL, or NEUTRAL | Yes | Minutes |
 
-### L1: Unit Tests
+### L1: Unit Tests ([details](TECHNICAL.md#level-1-unit-tests))
 
 Extracts every fenced code block from the skill's markdown files and validates syntax. Python blocks parsed with `ast.parse()`, SQL checked for structure, YAML validated with `yaml.safe_load()`, relative links verified. Zero LLM cost.
 
-### L2: Integration Tests
+### L2: Integration Tests ([details](TECHNICAL.md#level-2-integration-tests))
 
 Runs the real Claude Code agent against your Databricks workspace. Tests MCP tool connectivity, executes test cases from `ground_truth.yaml`, validates tool call success rates, and checks trace expectations.
 
-### L3: Static Eval
+### L3: Static Eval ([details](TECHNICAL.md#level-3-static-eval))
 
 An LLM judge evaluates the SKILL.md across 10 quality dimensions: self-contained, no conflicts, security, LLM-navigable structure, actionable instructions, scoped clearly, tool accuracy, examples valid, error handling, no hallucination triggers.
 
-### L4: Thinking Eval
+### L4: Thinking Eval ([details](TECHNICAL.md#level-4-thinking-eval))
 
 Evaluates HOW the agent reasons: efficiency (minimum tool calls?), clarity (confusion or backtracking?), recovery (error handling?), completeness (all steps finished?).
 
-### L5: Output Eval (WITH vs WITHOUT)
+### L5: Output Eval (WITH vs WITHOUT) ([details](TECHNICAL.md#level-5-output-eval))
 
 The core controlled experiment. Each test case runs WITH the skill and WITHOUT it, then assertions are classified:
 
@@ -258,7 +258,7 @@ dse setup --profile <name>                  # Register MCP server in Claude Code
 
 Write your `ground_truth.yaml` assertions BEFORE polishing the skill. The assertions define the specification. Then iterate on the SKILL.md until the judges pass.
 
-## Scoring
+## Scoring ([formula details](TECHNICAL.md#scoring-formulas))
 
 | Level | Pass Threshold | Formula |
 |-------|---------------|---------|
