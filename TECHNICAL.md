@@ -30,18 +30,21 @@ The evaluator tests a **Claude Code skill** (a SKILL.md document and its referen
 
 ### The Two Categories
 
-**Levels 1 and 3 — Auditing the skill document itself (no agent execution)**
+**Levels 1 and 2 — User-provided pytest tests (traditional testing)**
 
-These levels treat the SKILL.md as a static artifact and check its quality. The evaluator itself generates all the checks — you don't write test cases for these. They answer: *"Is this skill document well-formed, accurate, and high-quality?"*
+These levels discover and run **user-provided pytest files** from the skill's `eval/tests/` directory — just like traditional unit and integration testing. They answer: *"Does the skill's infrastructure work?"*
 
-- **L1 (Unit Tests)**: The evaluator parses every fenced code block out of SKILL.md and its reference `.md` files, then validates syntax — Python via `ast.parse()`, YAML via `yaml.safe_load()`, SQL via structural checks. It also verifies that relative markdown links point to files that exist. Optionally, if you put pytest tests in `eval/tests/`, it runs those too.
-- **L3 (Static Eval)**: An LLM judge reads the SKILL.md and scores it on 10 quality dimensions (is it self-contained? are instructions actionable? does it reference real tools?). Deterministic checks run first for free (hardcoded secrets scan, tool name cross-referencing against the MCP server).
+- **L1 (Unit Tests)**: Runs pytest tests from `eval/tests/` excluding those marked `@pytest.mark.integration`. These are standard unit tests: validate skill structure, check SKILL.md content, verify code examples parse correctly. No external services needed. Also runs built-in checks (code block syntax, MCP tool references, markdown links). If no user tests exist, L1 skips the pytest step and continues with built-in checks only.
+- **L2 (Integration Tests)**: Runs pytest tests from `eval/tests/` marked with `@pytest.mark.integration`. Databricks credentials are injected as environment variables (`DATABRICKS_HOST`, `TEST_CATALOG`, `TEST_SCHEMA`, `WAREHOUSE_ID`). These tests verify real connectivity, check that required resources exist, and validate MCP tool accessibility. Also runs built-in connectivity checks. If no user tests exist, L2 skips the pytest step and continues.
 
-**Levels 2, 4, and 5 — Testing the skill in action (real agent execution)**
+**Level 3 — Skill quality audit (LLM judge + MCP verification)**
+
+- **L3 (Static Eval)**: An LLM judge reads the SKILL.md and scores it on 10 quality dimensions (is it self-contained? are instructions actionable? does it reference real tools?). Deterministic checks run first for free (hardcoded secrets scan, tool name cross-referencing). Optionally, if MCP tools are configured, L3 invokes them end-to-end against Databricks to verify they actually work.
+
+**Levels 4 and 5 — Testing the skill in action (real agent execution)**
 
 These levels spin up a real Claude agent with the SKILL.md injected as system prompt, run it against a real Databricks workspace, and evaluate what happens. You define test cases in `ground_truth.yaml` — each test case is a prompt (a user request) plus expectations about what should happen. They answer: *"Does this skill actually make the agent better at the task?"*
 
-- **L2 (Integration Tests)**: Run the agent with each test prompt. Check: did it complete? Did it call the right MCP tools? Did it avoid banned tools? What was the tool success rate?
 - **L4 (Thinking Eval)**: Run the agent and evaluate its *reasoning process* — was it efficient? Did it recover from errors? Did it show clear understanding? Scored by an LLM judge reading the execution transcript.
 - **L5 (Output Eval)**: The controlled experiment. Run the agent twice — once WITH the skill, once WITHOUT — and compare. Also verify that resources were actually created in Databricks (not just mentioned in the response text), and compare against source-of-truth expected outputs.
 
@@ -49,36 +52,40 @@ These levels spin up a real Claude agent with the SKILL.md injected as system pr
 
 | Level | Test Source | Who Writes It | What Gets Tested |
 |-------|-----------|---------------|-----------------|
-| L1 | Built-in + optional `eval/tests/` | Evaluator + optionally you | Code block syntax, MCP tool availability, markdown links |
-| L2 | `eval/ground_truth.yaml` test cases | You | Agent completes tasks and uses correct tools |
-| L3 | Built-in 10-dimension rubric | Evaluator | SKILL.md document quality |
+| L1 | `eval/tests/test_unit.py` + built-in checks | You + evaluator | Skill structure, code syntax, MCP tool availability, links |
+| L2 | `eval/tests/test_integration.py` + connectivity checks | You + evaluator | Databricks connectivity, resources exist, MCP tools work |
+| L3 | Built-in 10-dimension rubric + optional MCP e2e | Evaluator | SKILL.md document quality, MCP tool invocation |
 | L4 | `ground_truth.yaml` + `thinking_instructions.md` | You | Agent's reasoning efficiency and clarity |
 | L5 | `ground_truth.yaml` + `source_of_truth/` files | You | Agent output quality, created assets, WITH vs WITHOUT |
 
 ### What You Provide vs What the Evaluator Generates
 
 **You provide** (in your skill's `eval/` directory):
-- `ground_truth.yaml` — Test cases: prompts + expectations (used by L2, L4, L5)
+- `tests/test_unit.py` — Unit tests for L1 (validate skill structure, no external deps)
+- `tests/test_integration.py` — Integration tests for L2 (require Databricks, marked `@pytest.mark.integration`)
+- `tests/conftest.py` — Shared fixtures (Databricks client, env vars)
+- `ground_truth.yaml` — Test cases: prompts + expectations (used by L4, L5)
 - `thinking_instructions.md` — Custom reasoning criteria for L4 (optional)
 - `output_instructions.md` — Custom output criteria for L5 (optional)
 - `source_of_truth/` files — Expected outputs for L5 comparison (optional)
-- `tests/` directory — Custom pytest tests for L1 (optional)
 
 **The evaluator generates** (built-in, no configuration needed):
 - L1 syntax validation of all code blocks
 - L1 MCP tool availability checking (AST-parsed from MCP server source)
 - L1 markdown link checking
+- L2 workspace/MCP connectivity checks
 - L3 security scanning (regex for hardcoded tokens)
 - L3 tool accuracy checking (cross-reference against MCP server)
 - L3 LLM quality rubric (10 dimensions)
+- L3 optional MCP end-to-end tool invocation
 
 ### Quick Reference: Requirements Per Level
 
 | Level | Agent? | LLM? | Workspace? | Runtime |
 |-------|--------|------|-----------|---------|
-| L1 Unit | No | No | No | Milliseconds |
-| L2 Integration | Yes | No | Yes | Minutes |
-| L3 Static | No | 1 call | No | Seconds |
+| L1 Unit | No | No | No | Seconds |
+| L2 Integration | No | No | Yes (env vars) | Seconds |
+| L3 Static | No | 1 call | Optional (MCP e2e) | Seconds |
 | L4 Thinking | Yes | 1 per test | Yes | Minutes |
 | L5 Output | Yes | 2-3 per test | Yes | Minutes-hours |
 
@@ -93,11 +100,11 @@ The `dse evaluate` command creates an `EvaluationSuiteConfig`, passes it to `run
 ```
 dse evaluate ./my-skill --levels all
   → orchestrator.run_evaluation_suite(config)
-    → UnitTestLevel().run(config)
-    → StaticEvalLevel().run(config)
-    → IntegrationTestLevel().run(config)
-    → ThinkingEvalLevel().run(config)
-    → OutputEvalLevel().run(config)
+    → UnitTestLevel().run(config)         # L1: syntax + user unit tests
+    → IntegrationTestLevel().run(config)  # L2: connectivity + user integration tests
+    → StaticEvalLevel().run(config)       # L3: LLM judge + MCP e2e
+    → ThinkingEvalLevel().run(config)     # L4: agent reasoning
+    → OutputEvalLevel().run(config)       # L5: WITH vs WITHOUT
     → _generate_report()
     → _log_suite_to_mlflow()
 ```
@@ -108,60 +115,35 @@ Each level's `.run(config)` method returns a `LevelResult` with score, feedbacks
 
 ## Level 1: Unit Tests
 
-**File**: `levels/unit_tests.py` (221 lines)
-**No agent. No LLM. No workspace. Runs in milliseconds.**
+**File**: `levels/unit_tests.py`
+**No agent. No LLM. No workspace. Runs in seconds.**
 
-L1 is a static audit of the skill document. It does NOT run a real agent — it treats SKILL.md and its reference files as text and validates the code examples and links within them.
+L1 runs user-provided unit tests and built-in syntax validation. The user-provided tests are standard pytest files — the same kind you'd write for any Python project.
 
 ### What it does — step by step
 
-**Step 1: Extract all code blocks from the skill's markdown files.**
+**Step 1: Extract and validate code blocks from SKILL.md.**
 
-The evaluator reads SKILL.md plus every reference `.md` file the skill includes. For each file, it uses a regex to extract every fenced code block and its declared language:
+The evaluator reads SKILL.md plus every reference `.md` file the skill includes. For each file, it extracts fenced code blocks and validates:
 
-```
-```python            ← language tag
-import os            ← code content
-print("hello")
-```                  ← end fence
-```
+- **Python blocks** → `ast.parse(code)` — catches syntax errors without executing
+- **SQL blocks** → Balanced parentheses + keyword checks
+- **YAML blocks** → `yaml.safe_load(code)` — catches indentation and structure errors
 
-This happens in `_extract_code_blocks()` which uses the regex `` ```(\w*)\n(.*?)``` `` with `re.DOTALL` to capture multi-line blocks.
+**Step 2: Check markdown links and MCP tool references.**
 
-**Step 2: Validate each code block by language.**
+- Relative links are verified to point to files that actually exist
+- MCP tool references (both `mcp__server__tool` and bare names) are cross-referenced against available tools via AST parsing of the MCP server source
 
-For each extracted block, the evaluator runs a language-specific syntax check:
+**Step 3: Run user-provided unit tests.**
 
-- **Python blocks** → `ast.parse(code)`. This is the same parser the Python interpreter uses. It catches syntax errors (missing colons, unmatched brackets, invalid indentation) but doesn't execute the code. A block like `print("hello"` would fail with `SyntaxError at line 1: '(' was never closed`.
-
-- **SQL blocks** → Balanced parentheses check. Counts `(` and `)` through the entire block, ensuring depth never goes negative and ends at zero. Also rejects empty blocks. This catches the most common SQL typos (missing closing parens in nested queries) without needing a full SQL parser.
-
-- **YAML blocks** → `yaml.safe_load(code)`. Uses PyYAML's safe loader to verify the YAML parses without errors. Catches issues like incorrect indentation, missing colons, or invalid characters.
-
-Each check produces a feedback entry like:
-```json
-{"name": "unit/python_syntax/SKILL.md:block_3", "value": "pass", "rationale": "Valid Python syntax"}
-```
-
-**Step 3: Check that referenced MCP tools actually exist.**
-
-The evaluator extracts all MCP tool references from the skill content — both explicit `mcp__databricks__tool_name` patterns and bare tool names that match known MCP tools. It then cross-references them against the actual tools available in the MCP server.
-
-The tool list is populated by statically parsing the MCP server's Python source code via AST (following `.mcp.json` → entry point → `server.py` → tool modules → `@mcp.tool` decorated functions). This is purely file reads + `ast.parse()` — no subprocess, no MCP connections.
-
-If MCP config isn't available (no `.mcp.json` found), the check is gracefully skipped.
-
-**Step 4: Check for broken relative links.**
-
-The evaluator scans all markdown files for link patterns `[text](target)` using regex. For each relative link (skipping `http://`, `https://`, `#`, and `mailto:` URLs), it checks whether the target file actually exists on disk relative to the skill directory. This catches dead references like `[See the API reference](api.md)` when `api.md` doesn't exist.
-
-**Step 5: Run user-provided pytest tests (optional).**
-
-If the skill has an `eval/tests/` directory, the evaluator runs `pytest` against it via `subprocess.run()` with a 120-second timeout. This is the only part of L1 where **you** write the tests. The evaluator captures stdout/stderr and reports pass/fail:
+If the skill has an `eval/tests/` directory, the evaluator runs `pytest` with `marker="not integration"` to discover and execute unit tests. Each test function produces its own feedback entry (via JUnit XML parsing):
 
 ```json
-{"name": "unit/pytest/suite", "value": "pass", "rationale": "5 passed in 0.3s"}
+{"name": "unit/pytest/TestSkillStructure::test_skill_md_exists", "value": "pass", "rationale": "Passed in 0.01s"}
 ```
+
+If no user tests exist, this step is skipped and L1 continues with built-in checks only.
 
 ### Scoring
 
@@ -169,141 +151,82 @@ If the skill has an `eval/tests/` directory, the evaluator runs `pytest` against
 score = passed_checks / total_checks
 ```
 
-All checks (syntax validations + link checks + pytest results) are weighted equally. A skill with 30 valid code blocks and 1 syntax error scores `30/31 = 0.97`. Pass threshold: `score >= 0.5`.
-
-### Output
-
-```json
-{
-  "level": "unit",
-  "score": 0.95,
-  "feedbacks": [
-    {"name": "unit/python_syntax/SKILL.md:block_3", "value": "pass", "rationale": "Valid Python syntax", "source": "CODE"},
-    {"name": "unit/sql_syntax/SKILL.md:block_7", "value": "pass", "rationale": "Valid SQL syntax", "source": "CODE"},
-    {"name": "unit/yaml_syntax/config.md:block_1", "value": "pass", "rationale": "Valid YAML syntax", "source": "CODE"},
-    {"name": "unit/tool_available/create_or_update_genie", "value": "pass", "rationale": "Tool 'create_or_update_genie' found in MCP server", "source": "CODE"},
-    {"name": "unit/tool_available/ask_genie", "value": "pass", "rationale": "Tool 'ask_genie' found in MCP server", "source": "CODE"},
-    {"name": "unit/link/SKILL.md/See spaces.md", "value": "pass", "rationale": "Link to 'spaces.md' exists", "source": "CODE"},
-    {"name": "unit/pytest/suite", "value": "pass", "rationale": "8 passed in 1.2s", "source": "CODE"}
-  ],
-  "metadata": {"code_blocks_tested": 30, "syntax_errors": 0}
-}
-```
+All checks (syntax validations + link checks + user test results) are weighted equally. Pass threshold: `score >= 0.5`.
 
 ### Why this matters
 
-If a skill teaches Claude to write Python like `from databricks.sdk import WorkspaceClient(`, that syntax error gets baked into Claude's context window and can cause it to generate broken code. Similarly, if a skill references `create_or_update_genie` but that tool doesn't exist in the MCP server, every agent-based level (L2, L4, L5) will waste minutes running an agent that can't succeed. L1 catches both problems in milliseconds before any expensive agent runs happen.
+User-provided unit tests let you validate your skill's specific requirements — correct frontmatter fields, expected sections, valid code examples — before any expensive agent runs. The built-in checks catch common issues like broken syntax and missing MCP tools.
 
 ---
 
 ## Level 2: Integration Tests
 
-**File**: `levels/integration_tests.py` (208 lines)
-**Requires agent + Databricks workspace + MCP tools.**
+**File**: `levels/integration_tests.py`
+**No agent. Requires Databricks workspace (via env vars). Runs in seconds.**
 
-L2 is NOT running test files from the project. It takes test cases you defined in `ground_truth.yaml`, spins up a **real Claude agent** with the SKILL.md injected, runs it against a **real Databricks workspace** via MCP tools, and checks whether the agent succeeded.
+L2 runs user-provided integration tests and built-in connectivity checks. Like L1, these are standard pytest files — but marked with `@pytest.mark.integration` and designed to hit real Databricks.
 
 ### What it does — step by step
 
-**Step 1: Verify MCP connectivity.**
+**Step 1: Check connectivity.**
 
-Before running any agent, L2 checks that all configured MCP servers (defined in `.mcp.json`) are reachable. If the Databricks MCP server isn't configured, the entire level is skipped with score 0.0. This prevents wasting minutes on agent runs that will fail immediately.
+L2 verifies the workspace is configured and MCP servers have resolvable tools. This catches broken configs before running any user tests.
 
-**Step 2: Load test cases from `ground_truth.yaml`.**
+**Step 2: Run user-provided integration tests.**
 
-Each test case has a prompt (what the user asks the agent to do) and expectations:
+If the skill has an `eval/tests/` directory, the evaluator runs `pytest` with `marker="integration"` to discover and execute integration tests. Databricks credentials are injected as environment variables:
 
-```yaml
-test_cases:
-  - id: create_simple_space
-    inputs:
-      prompt: "Create a Genie Space called 'Sales Analytics' using the table ac_demo.dc_assistant.customers"
-    expectations:
-      trace_expectations:
-        required_tools: [mcp__databricks__create_or_update_genie]
-        banned_tools: [Bash]
+| Env Var | Source |
+|---------|--------|
+| `DATABRICKS_HOST` | Workspace config |
+| `DATABRICKS_PROFILE` | Workspace config |
+| `TEST_CATALOG` | Workspace config |
+| `TEST_SCHEMA` | Workspace config |
+| `WAREHOUSE_ID` | Workspace config |
+
+User tests can use the `conftest.py` fixtures (`workspace_client`, `test_catalog`, etc.) to interact with real Databricks:
+
+```python
+@pytest.mark.integration
+def test_catalog_exists(workspace_client, test_catalog):
+    catalogs = [c.name for c in workspace_client.catalogs.list()]
+    assert test_catalog in catalogs
 ```
 
-If any test cases have `category: integration` in their metadata, only those are used. Otherwise all test cases are run.
+Each test function produces its own feedback entry:
 
-**Step 3: Run a real Claude agent for each test case.**
-
-For each test case, the evaluator calls `run_agent_sync_wrapper()`:
-
-```
-run_agent_sync_wrapper(prompt, skill_md, mcp_config)
-  → Claude Agent SDK creates a new agent session
-    → SKILL.md injected as system prompt
-    → MCP servers started (Databricks tools available)
-    → Agent streams events: tool_use, tool_result, text
-    → Events captured and assembled into TraceMetrics
-  → Returns AgentResult(response_text, events, trace_metrics)
+```json
+{"name": "integration/pytest/TestDatabricksConnectivity::test_workspace_reachable", "value": "pass", "rationale": "Passed in 0.5s"}
 ```
 
-The agent runs as a real Claude Code instance — it can call MCP tools, read files, write code. The `mcp_config` parameter tells it which MCP servers to connect to (typically the Databricks MCP server, providing tools like `create_or_update_genie`, `execute_sql`, etc.).
+If no user tests exist, this step is skipped and L2 continues with connectivity checks only.
 
-**Step 4: Check execution success.**
+**Step 3: Legacy fallback (backward compatibility).**
 
-The simplest check: did the agent produce a response longer than 10 characters? An empty or near-empty response means the agent failed to engage with the task.
-
-**Step 5: Check trace expectations.**
-
-The evaluator inspects the agent's execution trace (the record of every tool call it made) against the expectations in `ground_truth.yaml`:
-
-- **`required_tools`**: Did the agent call the expected MCP tools? If you expect the agent to call `create_or_update_genie`, it must appear in the trace. This verifies the skill is actually guiding the agent to use the right tools.
-
-- **`banned_tools`**: Did the agent avoid forbidden tools? Typically `Bash` is banned when an MCP tool exists for the job. If the skill should teach the agent to use `create_or_update_genie` instead of shelling out to `databricks genie create`, this catches regressions.
-
-- **`tool_limits`**: Did the agent stay within the call count limits? If `ground_truth.yaml` specifies `tool_limits: {Bash: 3}`, the evaluator verifies `Bash` was called at most 3 times. This catches skills that allow excessive tool usage (e.g., too many shell commands when MCP tools should be preferred).
-
-- **Tool success rate**: What percentage of tool calls returned success? Computed as `(total - failed) / total`. Must be >= 80%. If the agent is calling tools that consistently error, the skill may have incorrect instructions.
+If no user integration tests exist but `ground_truth.yaml` has test cases, L2 falls back to the legacy agent-based execution path: spinning up a Claude agent with MCP tools and running it against each test case. This preserves behavior for skills that haven't migrated to pytest-based testing.
 
 ### Scoring
 
 ```
-score = successful_tests / total_tests
+score = passed_checks / total_checks  (excluding skips)
 ```
 
-A test case is "successful" if the agent produced a non-empty response. Individual trace expectation checks are recorded as feedbacks but don't directly affect the binary success/fail per test case.
-
-### Output
-
-```json
-{
-  "level": "integration",
-  "score": 0.8,
-  "feedbacks": [
-    {"name": "integration/mcp_connectivity/databricks", "value": "pass", "source": "CODE"},
-    {"name": "integration/create_simple_space/execution", "value": "pass",
-     "rationale": "Agent completed in 12.3s", "source": "CODE"},
-    {"name": "integration/create_simple_space/required_tool/mcp__databricks__create_or_update_genie",
-     "value": "pass", "rationale": "Required tool 'create_or_update_genie' used", "source": "CODE"},
-    {"name": "integration/create_simple_space/banned_tool/Bash",
-     "value": "pass", "rationale": "Banned tool 'Bash' NOT used", "source": "CODE"},
-    {"name": "integration/create_simple_space/tool_success_rate",
-     "value": "pass", "rationale": "Tool success rate: 100% (3/3)", "source": "CODE"}
-  ],
-  "task_results": [
-    {"task_id": "create_simple_space", "execution_time_s": 12.3, "success": true, "tool_calls": 3}
-  ],
-  "metadata": {"num_integration_tests": 5, "success_rate": 0.8}
-}
-```
+All checks (connectivity + user test results) are weighted equally. Pass threshold: `score >= 0.5`.
 
 ### Why this matters
 
-L1 and L3 can tell you the skill document is well-written. L2 tells you it actually **works** — the agent can take the skill's instructions, connect to a real Databricks workspace, and execute the task. It's the first level where rubber meets road.
+User-provided integration tests verify the infrastructure your skill depends on actually works — Databricks is reachable, required catalogs/schemas exist, warehouses are accessible. These are fast, deterministic checks that run in seconds, catching environment issues before expensive agent runs (L4/L5).
 
 ---
 
 ## Level 3: Static Eval
 
 **File**: `levels/static_eval.py`
-**No agent. 1 LLM call for semantic dimensions. Deterministic checks are free.**
+**No agent. 1 LLM call for semantic dimensions. Deterministic checks are free. Optional MCP e2e.**
 
-L3 is a quality audit of the SKILL.md document. Like L1, it does not run an agent. Unlike L1 (which only checks syntax), L3 evaluates the document's content and structure — is it self-contained? Are the instructions actionable? Could it cause hallucinations?
+L3 is a quality audit of the SKILL.md document. Unlike L1/L2 (which run user-provided tests), L3 evaluates the document's content and structure via an LLM judge. It also optionally invokes MCP tools end-to-end against Databricks to verify they actually work.
 
-### The 10 Criteria (from [#406](https://github.com/databricks-solutions/ai-dev-kit/issues/406))
+### The 10+ Criteria
 
 | # | Criteria | Type | Scale |
 |---|----------|------|-------|
@@ -317,6 +240,9 @@ L3 is a quality audit of the SKILL.md document. Like L1, it does not run an agen
 | 8 | Examples Are Valid | Deterministic | 1-10 |
 | 9 | Error Handling Guidance | LLM | 1-10 |
 | 10 | No Hallucination Triggers | LLM | 1-10 |
+| 11 | MCP End-to-End Connectivity | Deterministic (optional) | 1-10 |
+
+Dimension 11 (MCP e2e) is optional — it only runs when MCP tools are configured. Configure probes in `manifest.yaml` under `mcp_e2e_probes`, or let it auto-detect safe read-only tools (`list_*`, `get_*`, `execute_sql`).
 
 ### Deduplication with L1
 
@@ -324,7 +250,7 @@ Criteria 7 (tool accuracy) and 8 (examples valid) overlap with L1's syntax and t
 
 The shared validation functions (`extract_code_blocks`, `check_python_syntax`, `check_sql_syntax`, `check_yaml_syntax`) live in `levels/shared_validators.py` and are imported by both L1 and L3.
 
-### How it works — two-phase evaluation
+### How it works — three-phase evaluation
 
 **Phase 1 — Deterministic (zero LLM cost):**
 
@@ -351,19 +277,38 @@ A single LLM call evaluates the remaining 8 semantic dimensions. The prompt incl
 
 The judge returns a JSON array scoring each dimension 1-10 with specific evidence (quotes from the skill) and actionable recommendations for any score below 7.
 
+**Phase 3 — MCP End-to-End (optional, zero LLM cost):**
+
+If MCP tools are configured, L3 invokes them against the real Databricks workspace to verify they actually work. This catches issues where tools exist in the MCP server but fail at runtime (auth errors, missing resources, etc.).
+
+Configure probes in `manifest.yaml`:
+
+```yaml
+mcp_e2e_probes:
+  - tool: execute_sql
+    params: { sql_query: "SELECT 1" }
+    expect_success: true
+  - tool: list_catalogs
+    params: {}
+    expect_success: true
+```
+
+If no probes are configured, L3 auto-detects safe tools (`list_*`, `get_*`, `execute_sql`) and probes up to 3 of them. If no MCP config exists, the phase is skipped entirely.
+
 **LLM unavailability**: If the LLM backend is not installed or the judge call fails, L3 returns explicit `"skip"` feedback entries for each LLM dimension and sets `metadata.llm_skipped = true`. The coverage-factor scoring (below) ensures the overall score reflects that most of the evaluation was skipped.
 
 ### Scoring
 
 ```
 overall_score = mean(all evaluated dimension scores)  # 1-10 scale
-coverage_factor = dimensions_evaluated / 10           # penalizes missing dims
+total_applicable = required_dims + optional_dims_evaluated  # 10 + (1 if MCP e2e ran)
+coverage_factor = dimensions_evaluated / total_applicable   # penalizes missing dims
 normalized_score = (overall_score / 10.0) * coverage_factor  # 0-1 for LevelResult.score
 ```
 
 A dimension **passes** at score >= 6, **fails** below 6.
 
-When only deterministic dimensions run (LLM unavailable), coverage_factor = 2/10 = 0.2, capping the max score at 0.2 to prevent inflation.
+Optional dimensions (MCP e2e) only count toward the total when actually evaluated. When only deterministic dimensions run (LLM unavailable), coverage is capped low to prevent inflation.
 
 ### Output format
 
@@ -398,7 +343,7 @@ When only deterministic dimensions run (LLM unavailable), coverage_factor = 2/10
 
 ### Why this matters
 
-A skill can have perfect syntax (L1 passes) but be structurally terrible — vague instructions, contradictory guidance, references to non-existent tools. L3 catches these higher-level quality issues before spending money on agent runs.
+A skill can have perfect syntax (L1 passes) and working infrastructure (L2 passes) but be structurally terrible — vague instructions, contradictory guidance, references to non-existent tools. L3 catches these higher-level quality issues. The optional MCP e2e phase goes further by verifying tools actually work at runtime, not just that they exist in the source code.
 
 ---
 
@@ -413,13 +358,13 @@ L4 evaluates **how the agent reasons**, not what it outputs. It runs the same re
 
 | Aspect | L2 (Integration) | L4 (Thinking) | L5 (Output) |
 |--------|------------------|---------------|-------------|
-| **Question answered** | Did the agent succeed? | How well did it reason? | Is the skill helping? |
-| **Agent runs** | 1 (WITH skill) | 1 (WITH skill) | 2 (WITH + WITHOUT) |
-| **Trace checks** | required/banned tools, success rate | required/banned tools, token budget | asset verification, SoT comparison |
+| **Question answered** | Does infrastructure work? | How well did the agent reason? | Is the skill helping? |
+| **Test source** | User pytest files | ground_truth.yaml | ground_truth.yaml |
+| **Agent runs** | 0 (pytest-based) | 1 (WITH skill) | 2 (WITH + WITHOUT) |
+| **Trace checks** | N/A (no agent) | required/banned tools, token budget | asset verification, SoT comparison |
 | **LLM judge** | None | Reasoning quality (4 dimensions) | Response quality (WITH vs WITHOUT) |
-| **Scoring signal** | Binary pass/fail per test | Continuous 1-5 per dimension | Assertion classification (POSITIVE/REGRESSION) |
 
-L4's unique value: it's the only level that feeds the full execution transcript to an LLM judge for reasoning quality assessment. L2 checks "did it work?" and L5 checks "what did it produce?" — L4 checks "how did it think?"
+L4's unique value: it's the only level that feeds the full execution transcript to an LLM judge for reasoning quality assessment. L2 checks "does the infrastructure work?" and L5 checks "what did the agent produce?" — L4 checks "how did it think?"
 
 ### What it does — step by step
 
@@ -735,21 +680,23 @@ Each fallback model gets 3 retries. If all exhausted: returns score 0.0. Workspa
 ### L1 Unit Tests
 
 ```
-score = passed_checks / total_checks       # 0-1
+score = passed_checks / total_checks       # 0-1 (syntax + user unit tests)
 pass_threshold = 0.5
 ```
 
 ### L2 Integration Tests
 
 ```
-score = successful_tests / total_tests     # 0-1 (binary per test case)
+score = passed_checks / total_checks       # 0-1 (connectivity + user integration tests, excluding skips)
+pass_threshold = 0.5
 ```
 
 ### L3 Static Eval
 
 ```
 overall_score = mean(all evaluated dimension scores)  # 1-10 scale
-coverage_factor = dimensions_evaluated / 10           # penalizes missing dims
+total_applicable = required_dims + optional_dims_evaluated  # 10 + (1 if MCP e2e)
+coverage_factor = dimensions_evaluated / total_applicable
 normalized_score = (overall_score / 10.0) * coverage_factor  # 0-1
 dimension_passes_at >= 6
 ```
@@ -802,9 +749,9 @@ composite_score = mean(all level scores)          # 0-1
 
 ---
 
-## Agent MCP Configuration (L2, L4, L5)
+## Agent MCP Configuration (L4, L5)
 
-L2/L4/L5 run a real Claude Code agent that needs MCP tools (e.g., a Databricks MCP server). The flow:
+L4 and L5 run a real Claude Code agent that needs MCP tools (e.g., a Databricks MCP server). L2 no longer requires an agent — it runs user-provided pytest tests instead. The agent flow:
 
 ```
 dse evaluate ./my-skill --levels all --mcp-json .mcp.json

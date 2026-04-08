@@ -88,6 +88,13 @@ STATIC_EVAL_DIMENSIONS = [
         "description": "Doesn't mention non-existent features or fake endpoints",
         "type": "llm",
     },
+    {
+        "id": "mcp_e2e",
+        "name": "MCP End-to-End Connectivity",
+        "description": "MCP tools can be invoked successfully against real Databricks",
+        "type": "deterministic",
+        "optional": True,
+    },
 ]
 
 _STATIC_EVAL_PROMPT = """You are evaluating a Claude Code skill file for quality. Your goal is to determine if this skill would "just work" — if an LLM agent could follow it successfully given only the information inside.
@@ -178,6 +185,14 @@ class StaticEvalLevel(EvalLevel):
         feedbacks.extend(llm_feedbacks)
         dimension_scores.update(llm_scores)
 
+        # Phase 3: End-to-end MCP tool execution (optional)
+        if config.mcp_config and config.mcp_config.servers:
+            logger.info("Running end-to-end MCP tool execution checks...")
+            mcp_e2e_feedbacks, mcp_e2e_score = self._run_mcp_e2e(config)
+            feedbacks.extend(mcp_e2e_feedbacks)
+            if mcp_e2e_score is not None:
+                dimension_scores["mcp_e2e"] = mcp_e2e_score
+
         # Collect recommendations from all feedbacks
         recommendations = []
         for f in feedbacks:
@@ -192,9 +207,18 @@ class StaticEvalLevel(EvalLevel):
         # Compute overall score with coverage factor
         # When fewer dimensions are evaluated (e.g., LLM unavailable),
         # the score is penalized proportionally to prevent inflation.
+        # Optional dimensions (e.g., mcp_e2e) only count toward the total
+        # when they are actually evaluated.
+        required_dims = [d for d in STATIC_EVAL_DIMENSIONS if not d.get("optional")]
+        optional_evaluated = [
+            d["id"] for d in STATIC_EVAL_DIMENSIONS
+            if d.get("optional") and d["id"] in dimension_scores
+        ]
+        total_applicable = len(required_dims) + len(optional_evaluated)
+
         if dimension_scores:
             overall_score_raw = sum(dimension_scores.values()) / len(dimension_scores)
-            coverage_factor = len(dimension_scores) / len(STATIC_EVAL_DIMENSIONS)
+            coverage_factor = len(dimension_scores) / total_applicable if total_applicable > 0 else 0.0
             score = (overall_score_raw / 10.0) * coverage_factor
         else:
             overall_score_raw = 0.0
@@ -206,7 +230,7 @@ class StaticEvalLevel(EvalLevel):
             "criteria": dimension_scores,
             "recommendations": recommendations,
             "dimensions_evaluated": len(dimension_scores),
-            "dimensions_total": len(STATIC_EVAL_DIMENSIONS),
+            "dimensions_total": total_applicable,
             "coverage_factor": round(coverage_factor, 2),
         }
 
@@ -522,3 +546,204 @@ class StaticEvalLevel(EvalLevel):
                 "source": "LLM_JUDGE",
             })
         return feedbacks, {}
+
+    def _run_mcp_e2e(
+        self, config: LevelConfig
+    ) -> tuple[list[dict], float | None]:
+        """Invoke MCP tools end-to-end to verify they work against Databricks.
+
+        Uses user-defined probes from manifest.yaml (mcp_e2e_probes) or
+        auto-detects safe read-only tools to call as smoke tests.
+        """
+        import subprocess
+        import sys
+        import json as json_mod
+
+        feedbacks = []
+        probes = config.test_instructions.mcp_e2e_probes
+
+        if not probes:
+            # Auto-detect: find safe probe tools from available MCP tools
+            probes = self._auto_detect_probes(config)
+
+        if not probes:
+            feedbacks.append({
+                "name": "static/mcp_e2e",
+                "value": "skip",
+                "rationale": "No MCP probe tools configured or auto-detected. "
+                             "Add mcp_e2e_probes to manifest.yaml to enable.",
+                "source": "CODE",
+            })
+            return feedbacks, None
+
+        passed = 0
+        total = 0
+
+        for probe in probes:
+            tool_name = probe.get("tool", "")
+            params = probe.get("params", {})
+            expect_success = probe.get("expect_success", True)
+            total += 1
+
+            # Find the full MCP tool name (mcp__server__tool)
+            full_tool_name = self._resolve_tool_name(tool_name, config)
+            if not full_tool_name:
+                feedbacks.append({
+                    "name": f"static/mcp_e2e/{tool_name}",
+                    "value": "fail",
+                    "rationale": f"Tool '{tool_name}' not found in available MCP tools",
+                    "source": "CODE",
+                })
+                continue
+
+            # Execute the probe via a subprocess that calls the MCP server
+            try:
+                result = self._invoke_mcp_tool(config, full_tool_name, params)
+                if result.get("success"):
+                    passed += 1
+                    feedbacks.append({
+                        "name": f"static/mcp_e2e/{tool_name}",
+                        "value": "pass",
+                        "rationale": f"Tool '{tool_name}' executed successfully",
+                        "source": "CODE",
+                    })
+                else:
+                    error_msg = result.get("error", "Unknown error")
+                    feedbacks.append({
+                        "name": f"static/mcp_e2e/{tool_name}",
+                        "value": "fail" if expect_success else "pass",
+                        "rationale": f"Tool '{tool_name}' returned error: {error_msg}",
+                        "source": "CODE",
+                    })
+                    if not expect_success:
+                        passed += 1
+            except Exception as e:
+                feedbacks.append({
+                    "name": f"static/mcp_e2e/{tool_name}",
+                    "value": "fail",
+                    "rationale": f"Failed to invoke '{tool_name}': {e}",
+                    "source": "CODE",
+                })
+
+        score = (passed / total * 10.0) if total > 0 else None
+        return feedbacks, score
+
+    def _auto_detect_probes(self, config: LevelConfig) -> list[dict]:
+        """Auto-detect safe probe tools from available MCP tools."""
+        if not config.mcp_config or not config.mcp_config.available_tools:
+            return []
+
+        probes = []
+        safe_prefixes = ("list_", "get_", "describe_")
+
+        for tool in config.mcp_config.available_tools:
+            bare_name = tool.split("__")[-1] if "__" in tool else tool
+            if bare_name.startswith(safe_prefixes):
+                probes.append({"tool": bare_name, "params": {}, "expect_success": True})
+                if len(probes) >= 3:  # Limit auto-detected probes
+                    break
+
+        # Also check for execute_sql which is a common safe probe
+        for tool in config.mcp_config.available_tools:
+            if "execute_sql" in tool:
+                probes.append({
+                    "tool": "execute_sql",
+                    "params": {"sql_query": "SELECT 1"},
+                    "expect_success": True,
+                })
+                break
+
+        return probes
+
+    def _resolve_tool_name(self, bare_name: str, config: LevelConfig) -> str | None:
+        """Resolve a bare tool name to its full mcp__server__tool name."""
+        if not config.mcp_config or not config.mcp_config.available_tools:
+            return None
+
+        # Exact match first
+        if bare_name in config.mcp_config.available_tools:
+            return bare_name
+
+        # Check if it's already a full name
+        if bare_name.startswith("mcp__"):
+            return bare_name if bare_name in config.mcp_config.available_tools else None
+
+        # Search for matching suffix
+        for tool in config.mcp_config.available_tools:
+            if tool.endswith(f"__{bare_name}"):
+                return tool
+
+        return None
+
+    def _invoke_mcp_tool(
+        self, config: LevelConfig, tool_name: str, params: dict
+    ) -> dict:
+        """Invoke an MCP tool by calling a helper script.
+
+        Uses a lightweight subprocess that imports the MCP server module
+        and calls the tool function directly.
+        """
+        import subprocess
+        import sys
+        import json as json_mod
+
+        # Extract server name and function name from mcp__server__tool
+        parts = tool_name.split("__")
+        if len(parts) < 3:
+            return {"success": False, "error": f"Invalid tool name format: {tool_name}"}
+
+        server_name = parts[1]
+        func_name = "__".join(parts[2:])  # Handle tools with __ in the name
+
+        # Build a small Python script that calls the tool
+        # Inject workspace config as env vars for auth
+        env_vars = {}
+        if config.workspace:
+            if config.workspace.host:
+                env_vars["DATABRICKS_HOST"] = config.workspace.host
+            if config.workspace.profile:
+                env_vars["DATABRICKS_PROFILE"] = config.workspace.profile
+            if config.workspace.warehouse_id and "warehouse_id" not in params:
+                params["warehouse_id"] = config.workspace.warehouse_id
+
+        script = f"""
+import json, sys
+try:
+    # Try calling the tool via the MCP server's function directly
+    from skill_evaluator.server import mcp
+    # Use the tool registry to find and call the function
+    tool_func = None
+    for tool in mcp._tool_manager._tools.values():
+        if tool.name == "{func_name}" or tool.name == "{tool_name}":
+            tool_func = tool.fn
+            break
+    if tool_func is None:
+        print(json.dumps({{"success": False, "error": "Tool function not found in server"}}))
+        sys.exit(0)
+    result = tool_func(**{json_mod.dumps(params)})
+    parsed = json.loads(result) if isinstance(result, str) else result
+    has_error = "error" in parsed if isinstance(parsed, dict) else False
+    print(json.dumps({{"success": not has_error, "result": str(parsed)[:500]}}))
+except Exception as e:
+    print(json.dumps({{"success": False, "error": str(e)}}))
+"""
+
+        import os
+        env = os.environ.copy()
+        env.update(env_vars)
+
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=env,
+            )
+            if proc.returncode != 0:
+                return {"success": False, "error": proc.stderr[-300:] if proc.stderr else "Non-zero exit"}
+            return json_mod.loads(proc.stdout.strip())
+        except subprocess.TimeoutExpired:
+            return {"success": False, "error": "Tool invocation timed out after 30s"}
+        except json_mod.JSONDecodeError:
+            return {"success": False, "error": f"Invalid JSON response: {proc.stdout[:200]}"}

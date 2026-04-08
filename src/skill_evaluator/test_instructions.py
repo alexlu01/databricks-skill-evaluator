@@ -112,6 +112,20 @@ class SkillTestInstructions:
             if tc.metadata and tc.metadata.get("category") == category
         ]
 
+    @property
+    def mcp_e2e_probes(self) -> list[dict]:
+        """MCP end-to-end probe definitions from manifest.yaml."""
+        return self.manifest.get("mcp_e2e_probes", [])
+
+    @property
+    def test_dir_override(self) -> str | None:
+        """Custom test directory path from manifest.yaml.
+
+        Can be absolute or relative to the skill directory.
+        If not set, defaults to eval/tests/ inside the skill dir.
+        """
+        return self.manifest.get("test_dir")
+
 
 def init_eval_config(skill_dir: Path, skill_name: str) -> Path:
     """Initialize an eval/ directory with template files.
@@ -197,6 +211,12 @@ test_cases:
 tool_modules: []
 description: "Evaluation config for {skill_name}"
 
+# Test directory — where L1/L2 look for pytest tests.
+# Default: eval/tests/ (relative to skill dir). Set to an absolute path
+# or relative path to use tests from another location.
+# test_dir: /absolute/path/to/tests
+# test_dir: ../../../.test/tests
+
 scorers:
   enabled:
     - python_syntax
@@ -214,6 +234,13 @@ scorers:
       max_total: 100000
     required_tools: []
     banned_tools: []
+
+# MCP end-to-end probes — L3 invokes these tools against real Databricks.
+# Uncomment and customize to verify MCP tools work at runtime.
+# mcp_e2e_probes:
+#   - tool: execute_sql
+#     params: {{ sql_query: "SELECT 1" }}
+#     expect_success: true
 
 quality_gates:
   syntax_valid: 1.0
@@ -261,5 +288,223 @@ in eval/source_of_truth/ for artifact-level comparison.
     sot_dir = eval_dir / "source_of_truth"
     sot_dir.mkdir(exist_ok=True)
 
+    # Create eval/tests/ directory with template test files
+    tests_dir = eval_dir / "tests"
+    tests_dir.mkdir(exist_ok=True)
+
+    # conftest.py — shared fixtures for unit and integration tests
+    conftest_path = tests_dir / "conftest.py"
+    if not conftest_path.exists():
+        conftest_path.write_text(_CONFTEST_TEMPLATE.format(skill_name=skill_name))
+
+    # test_unit.py — unit tests (no external dependencies)
+    unit_test_path = tests_dir / "test_unit.py"
+    if not unit_test_path.exists():
+        unit_test_path.write_text(_UNIT_TEST_TEMPLATE.format(skill_name=skill_name))
+
+    # test_integration.py — integration tests (require Databricks)
+    integration_test_path = tests_dir / "test_integration.py"
+    if not integration_test_path.exists():
+        integration_test_path.write_text(_INTEGRATION_TEST_TEMPLATE.format(skill_name=skill_name))
+
     logger.info(f"Initialized eval config in {eval_dir}")
     return eval_dir
+
+
+# ---------------------------------------------------------------------------
+# Test file templates
+# ---------------------------------------------------------------------------
+
+_CONFTEST_TEMPLATE = '''"""Shared fixtures for {skill_name} evaluation tests.
+
+Unit tests (no marker) run at L1. Integration tests (@pytest.mark.integration) run at L2.
+Environment variables are injected by the evaluator for integration tests:
+  DATABRICKS_HOST, DATABRICKS_PROFILE, TEST_CATALOG, TEST_SCHEMA, WAREHOUSE_ID
+"""
+
+import os
+from pathlib import Path
+
+import pytest
+
+
+def pytest_configure(config):
+    """Register custom markers."""
+    config.addinivalue_line("markers", "integration: marks tests as integration tests (require Databricks)")
+
+
+@pytest.fixture(scope="session")
+def skill_dir():
+    """Path to the skill directory (parent of eval/)."""
+    return Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="session")
+def skill_md(skill_dir):
+    """Contents of SKILL.md."""
+    skill_path = skill_dir / "SKILL.md"
+    if skill_path.exists():
+        return skill_path.read_text()
+    return ""
+
+
+@pytest.fixture(scope="session")
+def databricks_configured():
+    """Skip tests if Databricks is not configured."""
+    if not os.environ.get("DATABRICKS_HOST"):
+        pytest.skip("DATABRICKS_HOST not set — run dse auth first")
+    return True
+
+
+@pytest.fixture(scope="session")
+def workspace_client(databricks_configured):
+    """Create a Databricks WorkspaceClient from environment."""
+    from databricks.sdk import WorkspaceClient
+    client = WorkspaceClient(
+        host=os.environ.get("DATABRICKS_HOST"),
+        profile=os.environ.get("DATABRICKS_PROFILE"),
+    )
+    # Verify connectivity
+    client.current_user.me()
+    return client
+
+
+@pytest.fixture(scope="session")
+def test_catalog():
+    """Test catalog from environment."""
+    return os.environ.get("TEST_CATALOG", "main")
+
+
+@pytest.fixture(scope="session")
+def test_schema():
+    """Test schema from environment."""
+    return os.environ.get("TEST_SCHEMA", "default")
+
+
+@pytest.fixture(scope="session")
+def warehouse_id():
+    """SQL warehouse ID from environment."""
+    wid = os.environ.get("WAREHOUSE_ID")
+    if not wid:
+        pytest.skip("WAREHOUSE_ID not set")
+    return wid
+'''
+
+_UNIT_TEST_TEMPLATE = '''"""Unit tests for {skill_name}.
+
+These tests run at L1 (no Databricks or external services needed).
+They validate the skill structure, content, and code examples.
+"""
+
+from pathlib import Path
+
+import yaml
+
+
+class TestSkillStructure:
+    """Validate the skill directory has required files and structure."""
+
+    def test_skill_md_exists(self, skill_dir):
+        """SKILL.md must exist in the skill directory."""
+        assert (skill_dir / "SKILL.md").exists(), "SKILL.md not found"
+
+    def test_skill_md_not_empty(self, skill_md):
+        """SKILL.md must have meaningful content."""
+        assert len(skill_md.strip()) > 100, "SKILL.md is too short or empty"
+
+    def test_skill_md_has_frontmatter(self, skill_md):
+        """SKILL.md should have YAML frontmatter with name and description."""
+        assert skill_md.startswith("---"), "SKILL.md missing YAML frontmatter (---)"
+        # Extract frontmatter
+        parts = skill_md.split("---", 2)
+        assert len(parts) >= 3, "SKILL.md frontmatter not properly closed"
+        frontmatter = yaml.safe_load(parts[1])
+        assert frontmatter is not None, "Frontmatter is empty"
+        # TODO: Add checks for required frontmatter fields, e.g.:
+        # assert "name" in frontmatter, "Frontmatter missing 'name'"
+        # assert "description" in frontmatter, "Frontmatter missing 'description'"
+
+
+class TestSkillContent:
+    """Validate skill content quality."""
+
+    def test_no_todo_placeholders(self, skill_md):
+        """SKILL.md should not contain unresolved TODO placeholders."""
+        # TODO: Uncomment when skill is fully authored
+        # assert "TODO" not in skill_md, "SKILL.md contains unresolved TODOs"
+        pass
+
+    # TODO: Add more content validation tests specific to your skill:
+    # def test_has_usage_examples(self, skill_md):
+    #     """Skill should include usage examples."""
+    #     assert "## Example" in skill_md or "```" in skill_md
+    #
+    # def test_references_correct_tools(self, skill_md):
+    #     """Skill should reference the correct MCP tools."""
+    #     assert "mcp__databricks__" in skill_md
+'''
+
+_INTEGRATION_TEST_TEMPLATE = '''"""Integration tests for {skill_name}.
+
+These tests run at L2 and require a real Databricks workspace.
+Environment variables are injected by the evaluator:
+  DATABRICKS_HOST, DATABRICKS_PROFILE, TEST_CATALOG, TEST_SCHEMA, WAREHOUSE_ID
+"""
+
+import pytest
+
+
+@pytest.mark.integration
+class TestDatabricksConnectivity:
+    """Verify basic Databricks workspace connectivity."""
+
+    def test_workspace_reachable(self, workspace_client):
+        """Can authenticate and reach the workspace."""
+        user = workspace_client.current_user.me()
+        assert user.user_name is not None
+
+    def test_catalog_exists(self, workspace_client, test_catalog):
+        """The configured test catalog exists."""
+        catalogs = [c.name for c in workspace_client.catalogs.list()]
+        assert test_catalog in catalogs, f"Catalog '{{test_catalog}}' not found"
+
+    def test_schema_exists(self, workspace_client, test_catalog, test_schema):
+        """The configured test schema exists."""
+        schemas = [s.name for s in workspace_client.schemas.list(catalog_name=test_catalog)]
+        assert test_schema in schemas, f"Schema '{{test_schema}}' not found in {{test_catalog}}"
+
+
+@pytest.mark.integration
+class TestWarehouse:
+    """Verify SQL warehouse accessibility."""
+
+    def test_warehouse_accessible(self, workspace_client, warehouse_id):
+        """The configured SQL warehouse is accessible."""
+        warehouse = workspace_client.warehouses.get(warehouse_id)
+        assert warehouse is not None
+        assert warehouse.state is not None
+
+
+# TODO: Add skill-specific integration tests:
+#
+# @pytest.mark.integration
+# class TestSkillResources:
+#     """Verify resources required by the skill exist."""
+#
+#     def test_required_table_exists(self, workspace_client, test_catalog, test_schema):
+#         """A table the skill depends on must exist."""
+#         tables = [t.name for t in workspace_client.tables.list(
+#             catalog_name=test_catalog, schema_name=test_schema
+#         )]
+#         assert "my_required_table" in tables
+#
+#     def test_mcp_tool_works(self, workspace_client, warehouse_id):
+#         """Verify the MCP tool the skill uses actually works."""
+#         # Execute a simple SQL query to verify the warehouse works
+#         from databricks.sdk.service.sql import StatementState
+#         response = workspace_client.statement_execution.execute_statement(
+#             warehouse_id=warehouse_id,
+#             statement="SELECT 1 AS test_col",
+#         )
+#         assert response.status.state == StatementState.SUCCEEDED
+'''

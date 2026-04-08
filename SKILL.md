@@ -7,7 +7,9 @@ description: "Evaluates Claude Code skills using a 5-level testing pyramid again
 
 You are an evaluation agent. Follow the workflow below step by step.
 
-Levels run in cost order, not numerical order: L1 (free) and L3 (1 LLM call) run first as a quick gate. Agent-based levels L2, L4, L5 only run if the user requests full evaluation and the quick eval passes.
+Levels run in cost order: L1 (free), L2 (pytest-based, fast), and L3 (1 LLM call) run first as a quick gate. Agent-based levels L4 and L5 only run if the user requests full evaluation and the quick eval passes.
+
+L1 and L2 run **user-provided pytest tests** from `eval/tests/`. L1 runs tests without the `integration` marker (unit tests). L2 runs tests marked with `@pytest.mark.integration` (integration tests). If no tests exist, L1/L2 skip the pytest step and continue with built-in checks.
 
 ## Prerequisites
 
@@ -43,7 +45,8 @@ This installs `databricks-tools-core` and `databricks-mcp-server` (must be clone
 | "Full evaluation" / "Test everything" / "Evaluate my skill" | Phase 0 (full eval through Phase 4) |
 | "Help me set up evaluation" / "Init eval" | Phase 0 (stop after Phase 1 if no eval config) |
 | "Why is my skill making things worse?" | Phase 0 then skip to L5 in Phase 3 |
-| "Run integration tests" / "Run L2" | Phase 0 then skip to L2 in Phase 3 |
+| "Run unit tests" / "Run L1" | Phase 0 then run L1 only |
+| "Run integration tests" / "Run L2" | Phase 0 then run L2 only |
 | "Optimize my skill" / "Improve my SKILL.md" | Phase 4 refinement loop |
 
 Always ask the user what skill they want to evaluate if it is not immediately clear. 
@@ -74,9 +77,61 @@ Options: `--warehouse-id <id>`, `--experiment /Shared/skill-evals`.
 
 ---
 
-## Phase 1: Discover the Skill and its MCP Tools
+## Phase 1: Confirm Skill Location, Test Location, and MCP Tools
 
-Ask the user for the **skill name or directory path**. Skills should be in the `skills/` directory. If the user gives a name like "databricks-genie", it resolves to `skills/databricks-genie`. If they give a path, use it directly.
+**MANDATORY — DO NOT SKIP THIS PHASE. DO NOT PROCEED TO PHASE 2 UNTIL THE USER HAS EXPLICITLY CONFIRMED BOTH LOCATIONS.**
+
+You MUST ask the user two questions and wait for their answers before running any evaluation commands. Do not assume defaults. Do not say "No tests found" and move on. Ask and wait.
+
+### Question 1: Skill location
+
+Ask the user:
+
+> **Where is the skill directory?** (the folder containing SKILL.md)
+>
+> For example:
+> - A name like `databricks-genie` (I'll check `skills/databricks-genie`)
+> - A full path like `/Users/you/other-repo/databricks-skills/databricks-genie`
+
+If the user already provided the skill path in their initial message, confirm it back to them but still ask Question 2.
+
+### Question 2: Test location
+
+Ask the user:
+
+> **Where are the unit and integration tests?** L1 runs unit tests, L2 runs integration tests. These are standard pytest files you've written.
+>
+> Options:
+> - **A path** to a directory containing `test_*.py` files (e.g., `/Users/you/repo/.test/tests/`)
+> - **"eval/tests/"** to use the default location inside the skill directory
+> - **"none"** if you haven't written tests yet (built-in checks will still run)
+
+**STOP HERE AND WAIT.** Do not run any commands until the user answers both questions.
+
+### After the user confirms
+
+Once you have both answers:
+
+1. **If tests are external** (not in `eval/tests/`), update `eval/manifest.yaml` to set `test_dir`:
+
+```yaml
+# In eval/manifest.yaml — set this to the user's confirmed test path
+test_dir: /absolute/path/to/tests
+```
+
+2. **Confirm everything back** to the user before proceeding:
+
+> Ready to evaluate:
+> - **Skill**: `<skill_path>`
+> - **Tests**: `<test_dir>` (N test files found)
+> - **Ground truth**: N test cases / not configured
+> - **MCP**: configured / not configured
+>
+> Proceed?
+
+3. **Wait for the user to confirm** before moving to Phase 2.
+
+### Setup
 
 The MCP config is automatically loaded from the repo root `.mcp.json` — no need to ask for it unless the user has a custom location.
 
@@ -86,7 +141,7 @@ Run:
 dse init <skill_name>
 ```
 
-This discovers the skill and scaffolds eval templates if missing.
+This discovers the skill and scaffolds eval templates if missing (including `eval/tests/` with template test files).
 
 **GATE — MCP config check**: If the skill references MCP tools:
 1. Verify `.mcp.json` exists at the repo root.
@@ -95,32 +150,39 @@ This discovers the skill and scaffolds eval templates if missing.
 
 If the skill does NOT reference MCP tools, skip this gate entirely.
 
-**GATE — eval config check**: If `eval/ground_truth.yaml` doesn't exist or contains only TODOs, STOP and tell the user:
+**GATE — eval config check**: If `eval/ground_truth.yaml` doesn't exist or contains only TODOs for agent-based levels (L4/L5), note this but don't block L1/L2/L3:
 
-> Fill in the TODO placeholders before running evaluation:
+> For agent-based evaluation (L4/L5), fill in:
 > - `ground_truth.yaml` — test cases (prompts + expected outputs)
 > - `thinking_instructions.md` — what good reasoning looks like
 > - `output_instructions.md` — what correct output looks like
 >
 > For the full ground_truth.yaml schema, read [TECHNICAL.md section Data Formats](TECHNICAL.md#data-formats).
 
-If eval config is ready, proceed to Phase 2.
+Proceed to Phase 2.
 
 ---
 
-## Phase 2: Quick Eval (L1 + L3)
+## Phase 2: Quick Eval (L1 + L2 + L3)
 
-Run unit tests and static eval together — these are fast and don't require an agent:
+Run unit tests, integration tests, and static eval together — these are fast and don't require an agent:
 
 ```bash
-dse evaluate <skill_name> --levels unit,static
+dse evaluate <skill_name> --levels unit,integration,static
 ```
 
-**Parse the output** for L1 and L3 scores. Present:
+L1 validates code syntax, markdown links, MCP tool references, and runs any user-provided unit tests from `eval/tests/` (excluding `@pytest.mark.integration` tests). If no user tests exist, L1 skips that step and continues.
+
+L2 checks workspace/MCP connectivity and runs any user-provided integration tests from `eval/tests/` marked with `@pytest.mark.integration`. Databricks credentials are injected as environment variables. If no user integration tests exist, L2 skips and moves on. Falls back to legacy agent execution only if `ground_truth.yaml` has test cases and no user tests are found.
+
+L3 evaluates SKILL.md quality via LLM judge (10 dimensions) and optionally verifies MCP tools work end-to-end against Databricks (configured via `mcp_e2e_probes` in `manifest.yaml`).
+
+**Parse the output** for L1, L2, and L3 scores. Present:
 
 ```
 ## Quick Eval Summary
-- L1 Unit Tests: score% — N code blocks tested, N syntax errors
+- L1 Unit Tests: score% — N code blocks tested, N unit tests run
+- L2 Integration: score% — connectivity checks, N integration tests run
 - L3 Static Eval: score/10 — dimensions < 6 are priority fixes
 - Top issues: (2-3 most important findings)
 ```
@@ -129,31 +191,24 @@ dse evaluate <skill_name> --levels unit,static
 
 ---
 
-## Phase 3: Agent Eval (L2 + L4 + L5)
+## Phase 3: Agent Eval (L4 + L5)
 
 The evaluator automatically uses the repo root `.mcp.json` — no `--mcp-json` flag needed.
 
-Run all agent-based levels:
+Run agent-based levels:
 
 ```bash
-dse evaluate <skill_name> --levels integration,thinking,output --agent-timeout 300
+dse evaluate <skill_name> --levels thinking,output --agent-timeout 300
 ```
 
 Or run individual levels if the user asked for a specific one:
 
 ```bash
-dse evaluate <skill_name> --levels integration
 dse evaluate <skill_name> --levels thinking
 dse evaluate <skill_name> --levels output
 ```
 
 Optional flags: `--agent-model <model>`, `--agent-timeout <seconds>`, `--judge-model <model>`.
-
-### L2: Integration Tests
-
-Tests MCP tool connectivity and executes ground_truth test cases against a real Databricks workspace. Needs >= 80% tool success rate.
-
-**GATE**: If MCP connectivity failures appear, STOP. The workspace or MCP config is broken — L4 and L5 will also fail.
 
 ### L4: Thinking Eval
 
@@ -245,9 +300,9 @@ Write your `ground_truth.yaml` assertions BEFORE polishing the skill. The assert
 
 | Level | Pass | Formula |
 |-------|------|---------|
-| L1: Unit | >= 0.5 | passed_checks / total_checks |
-| L2: Integration | >= 0.5 | successful_tests / total_tests |
-| L3: Static | >= 0.5 | (mean_dimension / 10) * coverage_factor |
+| L1: Unit Tests | >= 0.5 | passed_checks / total_checks (syntax + user pytest tests) |
+| L2: Integration | >= 0.5 | passed_checks / total_checks (connectivity + user pytest integration tests) |
+| L3: Static | >= 0.5 | (mean_dimension / 10) * coverage_factor (+ optional MCP e2e) |
 | L4: Thinking | >= 0.5 | mean(dimension_scores) / 5 |
 | L5: Output | >= 0.5 | 50% response + 30% assets + 20% source_of_truth |
 | Composite | — | mean(all level scores) |

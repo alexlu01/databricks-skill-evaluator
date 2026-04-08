@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import logging
 import re
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -80,10 +78,16 @@ class UnitTestLevel(EvalLevel):
         tool_feedbacks = _check_tool_references(config)
         feedbacks.extend(tool_feedbacks)
 
-        # 4. Run pytest if eval/tests/ directory exists
-        test_dir = config.skill.path / "eval" / "tests"
-        if test_dir.is_dir():
-            pytest_results = _run_pytest(test_dir)
+        # 4. Run user-provided unit tests (exclude integration-marked tests)
+        from .pytest_runner import resolve_test_dir, run_pytest_with_markers
+        test_dir = resolve_test_dir(config.skill.path, config.test_instructions)
+        if test_dir:
+            pytest_results = run_pytest_with_markers(
+                test_dir=test_dir,
+                marker="not integration",
+                timeout=120,
+                feedback_prefix="unit/pytest",
+            )
             feedbacks.extend(pytest_results)
 
         # Compute score
@@ -206,36 +210,3 @@ def _check_tool_references(config) -> list[dict[str, Any]]:
     return results
 
 
-def _run_pytest(test_dir: Path) -> list[dict[str, Any]]:
-    """Run pytest on a test directory and return structured results."""
-    results = []
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", str(test_dir), "--tb=short", "-q"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        passed = proc.returncode == 0
-        results.append({
-            "name": "unit/pytest/suite",
-            "value": "pass" if passed else "fail",
-            "rationale": proc.stdout[-500:] if proc.stdout else proc.stderr[-500:],
-            "source": "CODE",
-        })
-    except subprocess.TimeoutExpired:
-        results.append({
-            "name": "unit/pytest/suite",
-            "value": "fail",
-            "rationale": "pytest timed out after 120 seconds",
-            "source": "CODE",
-        })
-    except Exception as e:
-        results.append({
-            "name": "unit/pytest/suite",
-            "value": "fail",
-            "rationale": f"Failed to run pytest: {e}",
-            "source": "CODE",
-        })
-
-    return results

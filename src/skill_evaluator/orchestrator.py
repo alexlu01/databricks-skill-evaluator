@@ -31,7 +31,7 @@ class EvaluationSuiteConfig:
     skill: SkillDescriptor
     test_instructions: SkillTestInstructions
     mcp_config: Optional[MCPConfig] = None
-    levels: list[str] = field(default_factory=lambda: ["unit", "static", "thinking", "output"])
+    levels: list[str] = field(default_factory=lambda: ["unit", "integration", "static", "thinking", "output"])
     agent_model: Optional[str] = None
     agent_timeout: int = 0  # 0 = no timeout
     judge_model: Optional[str] = None
@@ -82,8 +82,8 @@ def _get_level_classes() -> dict[str, type[EvalLevel]]:
     }
 
 
-# Execution order (levels without agent first, then agent-based)
-_LEVEL_ORDER = ["unit", "static", "integration", "thinking", "output"]
+# Execution order: fast local checks first, then workspace-dependent, then agent-based
+_LEVEL_ORDER = ["unit", "integration", "static", "thinking", "output"]
 
 
 def run_evaluation_suite(config: EvaluationSuiteConfig) -> EvaluationSuiteResult:

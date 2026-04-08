@@ -178,7 +178,10 @@ def init_eval_config(skill_dir: str) -> str:
             "status": "initialized",
             "eval_dir": str(eval_dir),
             "files_created": files,
-            "next_step": "Edit the TODO placeholders in ground_truth.yaml, thinking_instructions.md, and output_instructions.md with your own test cases and evaluation criteria.",
+            "next_step": "Edit the TODO placeholders in ground_truth.yaml, "
+                        "test files in tests/ (test_unit.py, test_integration.py), "
+                        "thinking_instructions.md, and output_instructions.md "
+                        "with your own test cases and evaluation criteria.",
         })
     except Exception as e:
         return _safe_json({"error": str(e), "error_type": type(e).__name__})
@@ -193,12 +196,13 @@ def run_unit_tests(
     skill_dir: str,
     mcp_json_path: Optional[str] = None,
 ) -> str:
-    """Run Level 1 unit tests on a skill — validate syntax and tool availability.
+    """Run Level 1 unit tests on a skill — validate syntax, tool availability, and user tests.
 
     Extracts all fenced code blocks from SKILL.md and reference files,
     validates Python/SQL/YAML syntax, checks that referenced MCP tools
-    actually exist in the MCP server, and checks for broken markdown links.
-    No agent execution needed. Runs in seconds.
+    actually exist in the MCP server, checks for broken markdown links,
+    and runs any user-provided pytest unit tests from eval/tests/ (excluding
+    tests marked with @pytest.mark.integration).
 
     Args:
         skill_dir: Absolute path to the skill directory
@@ -225,13 +229,18 @@ def run_static_eval(
 ) -> str:
     """Run Level 3 static evaluation — LLM judge scores the SKILL.md quality.
 
-    Evaluates the skill document itself (without execution) across 10 dimensions
-    on a 1-10 scale: self-contained, no conflicts, security, LLM-navigable structure,
-    actionable instructions, scoped clearly, tool accuracy, examples valid,
-    error handling guidance, no hallucination triggers.
+    Evaluates the skill document itself across 10+ dimensions on a 1-10 scale:
+    self-contained, no conflicts, security, LLM-navigable structure, actionable
+    instructions, scoped clearly, tool accuracy, examples valid, error handling
+    guidance, no hallucination triggers.
+
+    If MCP tools are configured, also performs end-to-end MCP tool invocation
+    to verify they work against the real Databricks workspace. Configure probes
+    in manifest.yaml under mcp_e2e_probes, or let it auto-detect safe tools.
 
     Returns per-criteria scores, an overall score, and specific recommendations.
-    Deterministic checks (tool accuracy, examples, secrets) run first at zero cost.
+    Deterministic checks (tool accuracy, examples, secrets, MCP e2e) run first
+    at zero cost.
 
     Args:
         skill_dir: Absolute path to the skill directory
@@ -252,30 +261,34 @@ def run_static_eval(
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
-async def run_integration_tests(
+def run_integration_tests(
     skill_dir: str,
     mcp_json_path: Optional[str] = None,
     agent_model: Optional[str] = None,
     agent_timeout: int = 0,
     experiment: Optional[str] = None,
 ) -> str:
-    """Run Level 2 integration tests — end-to-end against real Databricks.
+    """Run Level 2 integration tests — user-provided pytest tests against real Databricks.
 
-    Executes the real Claude Code agent with the skill against your Databricks
-    workspace. Tests MCP tool connectivity, runs test cases, and validates
-    tool call success rates. Takes several minutes per test case.
+    Discovers pytest files in eval/tests/ marked with @pytest.mark.integration,
+    injects Databricks credentials as environment variables, and runs them.
+    Also performs built-in connectivity checks (workspace reachable, MCP tools
+    resolvable).
+
+    Falls back to legacy agent-based execution if no user integration tests
+    are found but ground_truth.yaml has test cases.
 
     Args:
         skill_dir: Absolute path to the skill directory
         mcp_json_path: Path to .mcp.json with Databricks MCP server config (auto-discovered if omitted)
-        agent_model: Claude model override for agent execution
-        agent_timeout: Timeout in seconds per agent run (default: 300)
+        agent_model: Claude model override for legacy agent fallback
+        agent_timeout: Timeout in seconds for legacy agent fallback (default: 300)
         experiment: MLflow experiment path for trace logging (uses saved config if omitted)
     """
     try:
         config = _build_level_config(skill_dir, mcp_json_path, agent_model, agent_timeout, experiment=experiment)
         from .levels.integration_tests import IntegrationTestLevel
-        result = await asyncio.to_thread(IntegrationTestLevel().run, config)
+        result = IntegrationTestLevel().run(config)
         return _safe_json(result.to_dict())
     except Exception as e:
         return _safe_json({"error": str(e), "error_type": type(e).__name__})

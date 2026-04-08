@@ -118,15 +118,25 @@ This creates `skills/my-skill/eval/` with template files:
 
 ```
 skills/my-skill/eval/
-  ground_truth.yaml           # Test cases — prompts + expected outputs
+  tests/                      # User-provided pytest tests
+    conftest.py               # Shared fixtures (Databricks client, env vars)
+    test_unit.py              # Unit tests (L1) — no external deps
+    test_integration.py       # Integration tests (L2) — require Databricks
+  ground_truth.yaml           # Test cases — prompts + expected outputs (L4/L5)
   manifest.yaml               # Scorer config
   thinking_instructions.md    # What good reasoning looks like
   output_instructions.md      # What correct output looks like
 ```
 
-### Step 6: Write your test cases
+### Step 6: Write your tests
 
-Open `skills/my-skill/eval/ground_truth.yaml` and replace the TODO placeholders with real test cases:
+**Unit tests** (`eval/tests/test_unit.py`): These run at L1. Write standard pytest tests that validate your skill structure, content, and code examples. No external services needed.
+
+**Integration tests** (`eval/tests/test_integration.py`): These run at L2. Mark them with `@pytest.mark.integration`. They receive Databricks credentials as environment variables (`DATABRICKS_HOST`, `TEST_CATALOG`, `TEST_SCHEMA`, `WAREHOUSE_ID`) and can use the `workspace_client` fixture from `conftest.py` to verify resources exist, connectivity works, etc.
+
+If no test files exist, L1/L2 skip the pytest step and continue with built-in checks (syntax validation, MCP tool references, connectivity).
+
+**Ground truth** (`eval/ground_truth.yaml`): For agent-based levels (L4/L5). Replace the TODO placeholders with real test cases:
 
 ```yaml
 test_cases:
@@ -187,27 +197,27 @@ Every evaluation generates:
 
 ## Evaluation Levels
 
-Levels run in cost order. L1 and L3 are fast gates; L2/L4/L5 are agent-based.
+Levels run in cost order. L1, L2, and L3 are fast gates; L4/L5 are agent-based.
 
 | Level | Name | What It Tests | Needs Agent? | Time |
 |-------|------|---------------|-------------|------|
-| L1 | [**Unit Tests**](TECHNICAL.md#level-1-unit-tests) | Extracts fenced code blocks from markdown and validates syntax (`ast.parse`, SQL structure, `yaml.safe_load`); checks relative links resolve | No | Seconds |
-| L3 | [**Static Eval**](TECHNICAL.md#level-3-static-eval) | LLM judge scores SKILL.md on 10 quality dimensions (security, structure, tool accuracy, examples, error handling, etc.) | No | ~30s |
-| L2 | [**Integration**](TECHNICAL.md#level-2-integration-tests) | Spawns a real Claude agent with MCP tools against your Databricks workspace; runs `ground_truth.yaml` test cases and validates tool call traces | Yes | Minutes |
-| L4 | [**Thinking**](TECHNICAL.md#level-4-thinking-eval) | Evaluates agent reasoning quality — efficiency (minimum tool calls?), clarity (backtracking?), recovery (error handling?), completeness | Yes | Minutes |
-| L5 | [**Output**](TECHNICAL.md#level-5-output-eval) | Controlled experiment: runs each test case WITH and WITHOUT the skill, then classifies assertions as POSITIVE, REGRESSION, NEEDS_SKILL, or NEUTRAL | Yes | Minutes |
+| L1 | [**Unit Tests**](TECHNICAL.md#level-1-unit-tests) | User-provided unit tests from `eval/tests/` + built-in syntax validation, MCP tool checks, markdown links | No | Seconds |
+| L2 | [**Integration**](TECHNICAL.md#level-2-integration-tests) | User-provided integration tests from `eval/tests/` (marked `@pytest.mark.integration`) + connectivity checks | No | Seconds |
+| L3 | [**Static Eval**](TECHNICAL.md#level-3-static-eval) | LLM judge scores SKILL.md on 10+ quality dimensions + optional end-to-end MCP tool verification | No | ~30s |
+| L4 | [**Thinking**](TECHNICAL.md#level-4-thinking-eval) | Evaluates agent reasoning quality — efficiency, clarity, recovery, completeness | Yes | Minutes |
+| L5 | [**Output**](TECHNICAL.md#level-5-output-eval) | Controlled experiment: WITH vs WITHOUT skill comparison, asset verification, source-of-truth | Yes | Minutes |
 
 ### L1: Unit Tests ([details](TECHNICAL.md#level-1-unit-tests))
 
-Extracts every fenced code block from the skill's markdown files and validates syntax. Python blocks parsed with `ast.parse()`, SQL checked for structure, YAML validated with `yaml.safe_load()`, relative links verified. Zero LLM cost.
+Runs user-provided pytest unit tests from `eval/tests/` (excluding `@pytest.mark.integration` tests). Also validates code block syntax (`ast.parse`, SQL, YAML), checks MCP tool references, and verifies markdown links. If no user tests exist, skips to built-in checks.
 
 ### L2: Integration Tests ([details](TECHNICAL.md#level-2-integration-tests))
 
-Runs the real Claude Code agent against your Databricks workspace. Tests MCP tool connectivity, executes test cases from `ground_truth.yaml`, validates tool call success rates, and checks trace expectations.
+Runs user-provided pytest integration tests from `eval/tests/` marked with `@pytest.mark.integration`. Databricks credentials are injected as environment variables (`DATABRICKS_HOST`, `TEST_CATALOG`, `WAREHOUSE_ID`, etc.). Also performs built-in connectivity checks (workspace reachable, MCP tools resolvable). If no user tests exist, skips the pytest step and continues.
 
 ### L3: Static Eval ([details](TECHNICAL.md#level-3-static-eval))
 
-An LLM judge evaluates the SKILL.md across 10 quality dimensions: self-contained, no conflicts, security, LLM-navigable structure, actionable instructions, scoped clearly, tool accuracy, examples valid, error handling, no hallucination triggers.
+An LLM judge evaluates the SKILL.md across 10 quality dimensions: self-contained, no conflicts, security, LLM-navigable structure, actionable instructions, scoped clearly, tool accuracy, examples valid, error handling, no hallucination triggers. Optionally verifies MCP tools end-to-end against Databricks (configure `mcp_e2e_probes` in `manifest.yaml`).
 
 ### L4: Thinking Eval ([details](TECHNICAL.md#level-4-thinking-eval))
 
@@ -262,9 +272,9 @@ Write your `ground_truth.yaml` assertions BEFORE polishing the skill. The assert
 
 | Level | Pass Threshold | Formula |
 |-------|---------------|---------|
-| L1: Unit | >= 50% | passed_checks / total_checks |
-| L2: Integration | >= 50% | successful_tests / total_tests |
-| L3: Static | >= 50% | (mean_dimension / 10) * coverage_factor |
+| L1: Unit Tests | >= 50% | passed_checks / total_checks (syntax + user unit tests) |
+| L2: Integration | >= 50% | passed_checks / total_checks (connectivity + user integration tests) |
+| L3: Static | >= 50% | (mean_dimension / 10) * coverage_factor (+ optional MCP e2e) |
 | L4: Thinking | >= 50% | mean(dimension_scores) / 5 |
 | L5: Output | >= 50% | 50% response + 30% assets + 20% source_of_truth |
 | Composite | — | mean(all level scores) |
