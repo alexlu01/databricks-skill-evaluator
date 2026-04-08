@@ -228,6 +228,125 @@ def init(skill_dir: str):
 
 @main.command()
 @click.argument("skill_dir", type=click.Path())
+@click.option("--from-usage", "from_usage", is_flag=True, help="Also mine session history for real usage patterns")
+@click.option("--session-dir", type=click.Path(), default=None, help="Override Claude Code sessions directory")
+@click.option("--model", default=None, help="LLM model for generation")
+@click.option("--num-cases", default=8, type=int, help="Target number of test cases (default: 8)")
+@click.option("--no-review", is_flag=True, help="Skip interactive review after generation")
+def generate(skill_dir: str, from_usage: bool, session_dir: str, model: str, num_cases: int, no_review: bool):
+    """Auto-generate evaluation test cases for a skill.
+
+    Analyzes SKILL.md to produce ground_truth.yaml, thinking_instructions.md,
+    and output_instructions.md. Optionally mines session history for real usage
+    patterns with --from-usage.
+
+    After generation, launches an interactive review panel unless --no-review.
+
+    SKILL_DIR can be a name (resolved from skills/) or a path.
+    """
+    import json as _json
+
+    from .generate.skill_analyzer import analyze_skill
+    from .generate.test_case_generator import generate_test_cases, write_generated_files
+    from .generate.usage_scanner import scan_usage
+    from .generate.reviewer import review_test_cases
+    from .paths import resolve_skill_dir
+    from .skill_discovery import SkillDescriptor, SkillDiscoveryError
+
+    resolved = resolve_skill_dir(skill_dir)
+    try:
+        skill = SkillDescriptor.from_directory(resolved)
+    except SkillDiscoveryError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+
+    # Step 1: Analyze skill
+    click.echo(f"Analyzing skill: {skill.name}")
+    analysis = analyze_skill(skill.name, skill.description, skill.skill_md_content)
+    click.echo(f"  Steps detected: {len(analysis.steps)}")
+    click.echo(f"  Scripts: {len(analysis.scripts)} ({', '.join(analysis.scripts[:5])})")
+    click.echo(f"  Error scenarios: {len(analysis.error_scenarios)}")
+    click.echo(f"  Edge cases: {len(analysis.edge_cases)}")
+
+    # Step 2: Scan usage (optional)
+    usage_examples = None
+    if from_usage:
+        click.echo(f"\nScanning session history...")
+        usage_examples = scan_usage(
+            skill.name,
+            analysis.scripts,
+            session_dir=session_dir,
+        )
+        click.echo(f"  Found {len(usage_examples)} unique usage patterns")
+
+    # Step 3: Generate test cases
+    click.echo(f"\nGenerating test cases...")
+    try:
+        result = generate_test_cases(
+            analysis=analysis,
+            usage_examples=usage_examples,
+            num_cases=num_cases,
+            model=model,
+        )
+    except Exception as e:
+        click.echo(f"Generation failed: {e}", err=True)
+        sys.exit(1)
+
+    tc_count = len(result.ground_truth.get("test_cases", []))
+    categories = {}
+    for tc in result.ground_truth.get("test_cases", []):
+        cat = tc.get("metadata", {}).get("category", "unknown")
+        categories[cat] = categories.get(cat, 0) + 1
+    cat_str = ", ".join(f"{v} {k}" for k, v in categories.items())
+    click.echo(f"  Generated {tc_count} test cases ({cat_str})")
+
+    # Step 4: Write draft files
+    eval_dir = resolved / "eval"
+    written = write_generated_files(eval_dir, result)
+    click.echo(f"\nDraft files written:")
+    for file_type, path in written.items():
+        click.echo(f"  {path.name}")
+
+    # Step 5: Output review summary
+    if result.review_questions:
+        click.echo(f"\nReview questions:")
+        for q in result.review_questions:
+            click.echo(f"  • {q}")
+
+    # Step 6: Interactive review
+    if not no_review:
+        review_test_cases(eval_dir, review_questions=result.review_questions)
+    else:
+        click.echo(f"\nSkipped interactive review. Run 'dse review {skill_dir}' to review later.")
+        click.echo(f"\nNext: dse evaluate {skill.name} --levels unit,static")
+
+
+@main.command()
+@click.argument("skill_dir", type=click.Path())
+def review(skill_dir: str):
+    """Interactively review generated test cases for a skill.
+
+    Presents each test case one at a time for approval, editing, or removal.
+    Writes the final ground_truth.yaml after review.
+
+    SKILL_DIR can be a name (resolved from skills/) or a path.
+    """
+    from .generate.reviewer import review_test_cases
+    from .paths import resolve_skill_dir
+
+    resolved = resolve_skill_dir(skill_dir)
+    eval_dir = resolved / "eval"
+
+    if not eval_dir.is_dir():
+        click.echo(f"Error: No eval/ directory found in {resolved}", err=True)
+        click.echo(f"Run 'dse generate {skill_dir}' first.", err=True)
+        sys.exit(1)
+
+    review_test_cases(eval_dir)
+
+
+@main.command()
+@click.argument("skill_dir", type=click.Path())
 @click.option("--levels", default="unit,static", help="Comma-separated levels: unit,integration,static,thinking,output,all")
 @click.option("--mcp-json", type=click.Path(), default=None, help="Path to .mcp.json for MCP tools (defaults to repo root .mcp.json)")
 @click.option("--profile", default=None, help="Databricks config profile (uses saved config if omitted)")

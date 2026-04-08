@@ -128,7 +128,22 @@ skills/my-skill/eval/
   output_instructions.md      # What correct output looks like
 ```
 
-### Step 6: Write your tests
+### Step 6: Generate test cases (recommended)
+
+Auto-generate `ground_truth.yaml` + instruction files from your SKILL.md instead of writing them by hand:
+
+```bash
+dse generate my-skill                          # Generate from SKILL.md
+dse generate my-skill --from-usage             # Also mine real session history
+dse generate my-skill --no-review              # Skip interactive review (CI use)
+dse review my-skill                            # Review previously generated drafts
+```
+
+By default, `dse generate` launches an interactive review where you approve, edit, or remove each test case before it's finalized. **When running inside Claude Code, Claude must surface each generated test case for the user to review — not auto-approve or summarize.** If interactive prompts aren't possible, Claude should instruct the user to run the command via `!` prefix.
+
+### Step 7: Write additional tests (optional)
+
+If `dse generate` covered your needs, skip to Step 8. Otherwise, manually write or refine tests:
 
 **Unit tests** (`eval/tests/test_unit.py`): These run at L1. Write standard pytest tests that validate your skill structure, content, and code examples. No external services needed.
 
@@ -136,7 +151,7 @@ skills/my-skill/eval/
 
 If no test files exist, L1/L2 skip the pytest step and continue with built-in checks (syntax validation, MCP tool references, connectivity).
 
-**Ground truth** (`eval/ground_truth.yaml`): For agent-based levels (L4/L5). Replace the TODO placeholders with real test cases:
+**Ground truth** (`eval/ground_truth.yaml`): For agent-based levels (L4/L5). If you didn't use `dse generate`, replace the TODO placeholders with real test cases:
 
 ```yaml
 test_cases:
@@ -164,7 +179,7 @@ Also edit:
 
 See [skill-example/](skill-example/) for a complete annotated template.
 
-### Step 7: Run evaluation
+### Step 8: Run evaluation
 
 **Preferred: Let Claude Code run it.** Just ask Claude Code to evaluate your skill — it has access to the skill-evaluator MCP tools and will orchestrate the evaluation for you, choosing the right levels and options automatically. For example:
 
@@ -188,7 +203,7 @@ dse evaluate my-skill --levels all
 
 You don't need `--mcp-json` — the evaluator automatically uses the `.mcp.json` at the repo root.
 
-### Step 8: Review results
+### Step 9: Review results
 
 Every evaluation generates:
 - `skills/my-skill/eval/report.html` — visual report with per-check details
@@ -238,6 +253,8 @@ The core controlled experiment. Each test case runs WITH the skill and WITHOUT i
 dse list                                    # Show available skills
 dse auth --profile <name>                   # Authenticate with Databricks
 dse init <skill>                            # Create eval config templates
+dse generate <skill>                        # Auto-generate test cases from SKILL.md
+dse review <skill>                          # Interactive review of generated test cases
 dse evaluate <skill> --levels <levels>      # Run evaluation
 dse optimize <skill> --preset <preset>      # Optimize SKILL.md (GEPA)
 dse setup --profile <name>                  # Register MCP server in Claude Code
@@ -307,6 +324,11 @@ src/skill_evaluator/
   levels/                    # L1-L5 evaluation implementations
   grading/                   # Semantic grader, LLM backend
   scorers/                   # Deterministic + LLM-based scorers
+  generate/                  # Auto-generate test cases (dse generate)
+    skill_analyzer.py        #   Deterministic SKILL.md parser
+    usage_scanner.py         #   Session JSONL scanner for real usage
+    test_case_generator.py   #   LLM-powered test case generation
+    reviewer.py              #   Interactive review/interview panel
   optimize/                  # GEPA optimization
   reporting/                 # HTML report generator
 ```
